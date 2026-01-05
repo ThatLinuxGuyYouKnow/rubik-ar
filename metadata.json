@@ -1,0 +1,7 @@
+{
+  "name": "RubikAR GenAI Solver",
+  "description": "An AR-powered Rubik's Cube assistant that scans your cube and visualizes the solution in 3D using Gemini for move optimization.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
