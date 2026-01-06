@@ -104,7 +104,50 @@ function processYOLOOutput(output: ort.Tensor): DetectionResult[] {
     const detections: DetectionResult[] = [];
 
     // Handle different YOLO output formats
-    if (dims.length === 3 && dims[1] === 84) {
+    // Handle YOLO output format [1, 13, 8400]
+    if (dims.length === 3 && dims[1] === 13) {
+        const numPredictions = dims[2];
+        const stride = numPredictions; // Data is laid out as [channel0_all_preds, channel1_all_preds, ...]
+
+        for (let i = 0; i < numPredictions; i++) {
+            // Get objectness confidence first
+            const objectness = outputData[4 * stride + i];
+
+            if (objectness < 0.1) continue; // Skip low confidence early
+
+            // Bounding box (usually in pixels for ONNX models, so normalize)
+            const x = outputData[0 * stride + i] / MODEL_CONFIG.inputSize;
+            const y = outputData[1 * stride + i] / MODEL_CONFIG.inputSize;
+            const width = outputData[2 * stride + i] / MODEL_CONFIG.inputSize;
+            const height = outputData[3 * stride + i] / MODEL_CONFIG.inputSize;
+
+            // Find best class
+            let maxClassScore = 0;
+            let maxClassIndex = -1;
+
+            // Classes start at index 5 (after x,y,w,h,obj)
+            // We have 8 classes (indices 5-12)
+            for (let c = 0; c < 8; c++) {
+                const classProb = outputData[(5 + c) * stride + i];
+                if (classProb > maxClassScore) {
+                    maxClassScore = classProb;
+                    maxClassIndex = c;
+                }
+            }
+
+            const finalConfidence = objectness * maxClassScore;
+            const classId = maxClassIndex + 1; // 1-based index for yoloClasses
+
+            if (finalConfidence > 0.1 && (classId in yoloClasses)) {
+                detections.push({
+                    classId,
+                    className: yoloClasses[classId],
+                    confidence: finalConfidence,
+                    bbox: { x, y, width, height }
+                });
+            }
+        }
+    } else if (dims.length === 3 && dims[1] === 84) {
         // YOLOv8 format: [1, 84, num_predictions]
         const numPredictions = dims[2];
         const numClasses = 80; // COCO classes - but our model has 8
