@@ -40,6 +40,7 @@ interface DetectionResult {
         y: number;      // center y (normalized 0-1)
         width: number;  // width (normalized 0-1)
         height: number; // height (normalized 0-1)
+        angle: number;  // rotation angle in radians (from OBB)
     };
     gridPosition?: {
         row: number;
@@ -69,14 +70,17 @@ export async function runYoloModel(
         const output = outputData[session.outputNames[0]];
         const detections = processYOLOOutput(output);
 
-        // Filter by confidence threshold and only keep color detections (1-6)
+        // Filter by confidence threshold and only keep color detections (0-5)
         const filteredDetections = detections.filter(
             d => d.confidence >= MODEL_CONFIG.confidenceThreshold &&
-                d.classId >= 1 && d.classId <= 6 // Only colors, not cube_face or side_face
+                d.classId >= 0 && d.classId <= 5 // Only colors (0-5), not cube_face (6) or side_face (7)
         );
 
+        // Remove overlapping detections via NMS
+        const nmsDetections = nonMaximumSuppression(filteredDetections, MODEL_CONFIG.iouThreshold);
+
         // Sort detections for grid assignment
-        const sortedDetections = sortDetectionsForGrid(filteredDetections);
+        const sortedDetections = sortDetectionsForGrid(nmsDetections);
 
         // Assign grid positions
         const gridDetections = assignGridPositions(sortedDetections);
@@ -91,9 +95,9 @@ export async function runYoloModel(
 }
 
 function processYOLOOutput(output: ort.Tensor): DetectionResult[] {
-    // Common YOLO output formats:
-    // YOLOv8: [1, 84, 8400] where 84 = 4 (bbox) + 80 (classes) - but we have 8 classes
-    // Your model might be different
+    // YOLOv8 OBB output format: [1, 13, num_predictions]
+    // 13 channels = 4 bbox (x,y,w,h) + 8 class scores + 1 angle
+    // No objectness score — class scores ARE the confidence
 
     const outputData = output.data as Float32Array;
     const dims = output.dims;
@@ -103,96 +107,83 @@ function processYOLOOutput(output: ort.Tensor): DetectionResult[] {
 
     const detections: DetectionResult[] = [];
 
-    // Handle different YOLO output formats
-    // Handle YOLO output format [1, 13, 8400]
     if (dims.length === 3 && dims[1] === 13) {
+        // YOLOv8 OBB: [1, 13, num_predictions]
+        // Data is channel-major: [ch0_all_preds, ch1_all_preds, ..., ch12_all_preds]
         const numPredictions = dims[2];
-        const stride = numPredictions; // Data is laid out as [channel0_all_preds, channel1_all_preds, ...]
+        const stride = numPredictions;
 
         for (let i = 0; i < numPredictions; i++) {
-            // Get objectness confidence first
-            const objectness = outputData[4 * stride + i];
-
-            if (objectness < 0.1) continue; // Skip low confidence early
-
-            // Bounding box (usually in pixels for ONNX models, so normalize)
+            // Bounding box (pixels from model, normalize to 0-1)
             const x = outputData[0 * stride + i] / MODEL_CONFIG.inputSize;
             const y = outputData[1 * stride + i] / MODEL_CONFIG.inputSize;
             const width = outputData[2 * stride + i] / MODEL_CONFIG.inputSize;
             const height = outputData[3 * stride + i] / MODEL_CONFIG.inputSize;
 
-            // Find best class
+            // 8 class scores at channels 4-11 (no objectness)
             let maxClassScore = 0;
             let maxClassIndex = -1;
 
-            // Classes start at index 5 (after x,y,w,h,obj)
-            // We have 8 classes (indices 5-12)
             for (let c = 0; c < 8; c++) {
-                const classProb = outputData[(5 + c) * stride + i];
-                if (classProb > maxClassScore) {
-                    maxClassScore = classProb;
-                    maxClassIndex = c;
+                const score = outputData[(4 + c) * stride + i];
+                if (score > maxClassScore) {
+                    maxClassScore = score;
+                    maxClassIndex = c; // 0-based: 0=Blue, 1=Green, ..., 7=side_face
                 }
             }
 
-            const finalConfidence = objectness * maxClassScore;
-            const classId = maxClassIndex + 1; // 1-based index for yoloClasses
+            // Rotation angle at channel 12
+            const angle = outputData[12 * stride + i];
 
-            if (finalConfidence > 0.1 && (classId in yoloClasses)) {
+            if (maxClassScore > 0.1 && (maxClassIndex in yoloClasses)) {
                 detections.push({
-                    classId,
-                    className: yoloClasses[classId],
-                    confidence: finalConfidence,
-                    bbox: { x, y, width, height }
+                    classId: maxClassIndex,
+                    className: yoloClasses[maxClassIndex],
+                    confidence: maxClassScore,
+                    bbox: { x, y, width, height, angle }
                 });
             }
         }
     } else if (dims.length === 3 && dims[1] === 84) {
-        // YOLOv8 format: [1, 84, num_predictions]
+        // YOLOv8 standard (non-OBB) with 80 COCO classes: [1, 84, num_predictions]
         const numPredictions = dims[2];
-        const numClasses = 80; // COCO classes - but our model has 8
 
         for (let i = 0; i < numPredictions; i++) {
             const offset = i * 84;
 
-            // Bounding box: [x_center, y_center, width, height]
             const x = outputData[offset];
             const y = outputData[offset + 1];
             const width = outputData[offset + 2];
             const height = outputData[offset + 3];
-            const confidence = outputData[offset + 4];
 
-            // Find class with highest probability (skip first 4 bbox values + 1 confidence)
-            let maxClassProb = 0;
+            let maxClassScore = 0;
             let maxClassIndex = 0;
 
-            // Our classes are 1-8, but YOLO usually expects 0-7
-            for (let c = 0; c < numClasses; c++) {
-                const classProb = outputData[offset + 5 + c];
-                if (classProb > maxClassProb) {
-                    maxClassProb = classProb;
+            for (let c = 0; c < 80; c++) {
+                const score = outputData[offset + 4 + c];
+                if (score > maxClassScore) {
+                    maxClassScore = score;
                     maxClassIndex = c;
                 }
             }
 
-            // Adjust class index (if model uses 0-based indexing)
-            const classId = maxClassIndex + 1; // Convert to 1-8
-
-            if (classId in yoloClasses && confidence > 0.1) {
+            if (maxClassIndex in yoloClasses && maxClassScore > 0.1) {
                 detections.push({
-                    classId,
-                    className: yoloClasses[classId],
-                    confidence: confidence * maxClassProb,
-                    bbox: { x, y, width, height }
+                    classId: maxClassIndex,
+                    className: yoloClasses[maxClassIndex],
+                    confidence: maxClassScore,
+                    bbox: { x, y, width, height, angle: 0 }
                 });
             }
         }
-    } else if (dims.length === 3 && dims[2] === 6 + 4) {
-        // Alternative format: [1, num_predictions, 10] where 10 = [x, y, w, h, conf, class_probs...]
+    } else if (dims.length === 3) {
+        // Generic row-major format: [1, num_predictions, num_values]
         const numPredictions = dims[1];
+        const numValues = dims[2];
+        const numClasses = numValues - 5; // x,y,w,h,conf + classes
 
         for (let i = 0; i < numPredictions; i++) {
-            const offset = i * 10;
+            const offset = i * numValues;
 
             const x = outputData[offset];
             const y = outputData[offset + 1];
@@ -200,29 +191,26 @@ function processYOLOOutput(output: ort.Tensor): DetectionResult[] {
             const height = outputData[offset + 3];
             const confidence = outputData[offset + 4];
 
-            // Find class with highest probability from remaining 6 values
-            let maxClassProb = 0;
+            let maxClassScore = 0;
             let maxClassIndex = 0;
 
-            for (let c = 0; c < 6; c++) {
-                const classProb = outputData[offset + 5 + c];
-                if (classProb > maxClassProb) {
-                    maxClassProb = classProb;
-                    maxClassIndex = c + 1; // Convert to 1-6
+            for (let c = 0; c < numClasses; c++) {
+                const score = outputData[offset + 5 + c];
+                if (score > maxClassScore) {
+                    maxClassScore = score;
+                    maxClassIndex = c;
                 }
             }
 
             detections.push({
                 classId: maxClassIndex,
-                className: yoloClasses[maxClassIndex],
-                confidence: confidence * maxClassProb,
-                bbox: { x, y, width, height }
+                className: yoloClasses[maxClassIndex] || `class_${maxClassIndex}`,
+                confidence: confidence * maxClassScore,
+                bbox: { x, y, width, height, angle: 0 }
             });
         }
     } else {
-        // Generic parsing - adjust based on your actual model output
-        console.warn('Unknown output format, using generic parsing');
-        // Add your model-specific parsing logic here
+        console.warn('Unknown output format, dimensions:', dims);
     }
 
     return detections;
