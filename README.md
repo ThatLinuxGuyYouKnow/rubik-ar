@@ -106,4 +106,4 @@ The output format is `[1, 13, num_predictions]` where channels 0-3 are bbox (x, 
 
 ## License
 
-Private
+[MIT](LICENSE)
